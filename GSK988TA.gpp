@@ -1,0 +1,1409 @@
+; ===========================================
+; ПОСТПРОЦЕССОР ДЛЯ ТОКАРНОГО СТАНКА
+; СОВМЕСТИМОСТЬ: FANUC / GSK988T
+; ===========================================
+
+@init_post
+    ; === ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ===
+    global numeric first_feed m_feed_flag
+    global string tool_diameter_f tool_number_f spin_f xend_f cpos_f operation_name
+    global numeric drill_lower_zz drill_upper_zz drill_clearance_zz ffeed q ss
+    global numeric save_spin_unit save_x save_z save_tool ch_tool G112 first_line
+    global logical spin_dir_us spin_dir_us1 mak_grv ben2 mill_tool flag_feed flag_g112 flag_plane
+    global logical invert_x 
+    global numeric xold yold zold cold first_107
+    global integer plane
+    global integer save_g99 save_g96
+    global logical drill4x_active
+    global logical cartesian_active
+    global logical sv_operation
+    global logical need_cartesian_mode
+    global logical cartesian_was_active
+    global logical first_contour_move
+    global string current_operation_name
+
+    ; === КРИТИЧЕСКИ ВАЖНО: ОБЪЯВЛЯЕМ ПРАВИЛЬНУЮ ПЕРЕМЕННУЮ ===
+    global numeric max_spindle_speed
+
+    ; Переменные для обработки канавки
+    global logical groove_active
+    global numeric groove_first_x, groove_first_z
+    global numeric groove_min_x, groove_max_z, groove_min_z
+    global integer groove_segments
+    global string operation_type
+
+    ; Переменные для контроля шпинделя
+    global logical spindle_on
+    global logical g96_used
+    global logical coolant_on
+
+    ; Отслеживание предыдущего инструмента
+    global numeric prev_tool_number
+    global numeric last_z_pos
+    global numeric last_c_pos
+    global logical last_move_was_z
+    global logical in_cartesian_block
+    global logical need_c_zero
+    global logical need_g_code
+    global logical need_coolant
+
+    ; === ПЕРЕМЕННАЯ ДЛЯ СМЕЩЕНИЯ СИСТЕМЫ КООРДИНАТ (ЧЕРЕЗ ПЕРЕМЕННУЮ) ===
+    global numeric g_offset_var   ; значение 54, 55 и т.д.
+
+    ; === ИНИЦИАЛИЗАЦИЯ ===
+    groove_active = false
+    groove_segments = 0
+    operation_type = ""
+    g96_used = false
+    spindle_on = false
+    coolant_on = false
+    operation_name = ""
+    current_operation_name = ""
+    prev_tool_number = 0
+    max_spindle_speed = 2500
+    drill4x_active = false
+    cartesian_active = false
+    sv_operation = false
+    need_cartesian_mode = false
+    cartesian_was_active = false
+    first_contour_move = true
+    last_z_pos = 0
+    last_c_pos = 0
+    last_move_was_z = false
+    in_cartesian_block = false
+    need_c_zero = false
+    need_g_code = true
+    need_coolant = false
+
+    ; === ЗНАЧЕНИЕ СМЕЩЕНИЯ (ПО УМОЛЧАНИЮ G54) ===
+    g_offset_var = 54
+
+    ; === НАСТРОЙКИ НУМЕРАЦИИ СТРОК ===
+    num_user_procs = 15
+    line_labels = true
+    blknum_gen = true
+    blknum_exist = true
+    blknum = 10
+    blknum_delta = 5
+    blknum_max = 32000
+
+    ; === ФОРМАТЫ ВЫВОДА ===
+    numeric_def_f = '5.3'
+    integer_def_f = '5.0(p)'
+    gcode_f = '2.0(p)'
+    mcode_f = '2.0(p)'
+    xpos_f = '5.3(*2)'
+    xend_f = xpos_f
+    ypos_f = '5.3'
+    zpos_f = '5.3'
+    cpos_f = '5.3(*-1)'
+    feed_f = '4.3(p)'
+    tool_diameter_f = '5.3/1'
+    blknum_f = '5.0(p)'
+    tool_number_f = 'z2.0(n)'
+    gcode_space = TRUE
+    spin_f = '5.0(n)'
+
+    save_g99 = 94
+    save_g96 = 97
+
+endp
+
+; ===========================================
+; СТАНДАРТНЫЕ ПРОЦЕДУРЫ
+; ===========================================
+
+@start_of_file
+    {nl, 'O'program_number, ' (', g_file_name, ')'}
+    {nb, 'G00 G98'}
+    {nl}
+    {nl, '(SISTEMA KOORDINAT)'}
+    {nb, '#502 = 'g_offset_var:integer_def_f}
+    {nl, '(TOCHKA SMENY INSTRYMENTA)'}
+    {nl, '#500 = 300.0   (X)'}
+    {nl, '#501 = 150.0   (Z)'}
+    {nl, 'M51'}
+    {nb, 'G[#502]'}
+    {nb, 'G00 X[#500] Z[#501]'}
+endp
+
+@end_program
+    call @stop_spindle
+    call @coolant_off
+    {nb, 'G00 X[#500] Z[#501]'}
+    {nb, 'M30'}
+endp
+
+@end_of_file
+endp
+
+@relative_mode
+endp
+
+@absolute_mode
+endp
+
+@machine_plane
+endp
+
+@call_proc
+    {nb, 'M98 P'label}
+    {[' ('message, ')']}
+endp
+
+@proc
+    blknum = 10
+    {nl, ':'label}
+endp
+
+@end_proc
+endp
+
+@loop
+endp
+
+@end_loop
+endp
+
+@def_tool
+endp
+
+; ===========================================
+; ОБРАБОТКА КОММЕНТАРИЕВ (СОХРАНЕНИЕ ИМЕНИ ОПЕРАЦИИ)
+; ===========================================
+
+@message
+    if msg <> ""
+        {nb, '(', msg, ')'}
+        if msg <> "-------------------"
+            current_operation_name = msg
+            operation_name = msg
+        endif
+    endif
+endp
+
+; ===========================================
+; УПРАВЛЕНИЕ СОЖ
+; ===========================================
+
+@coolant_on
+    if coolant_on eq false
+        {nb, 'M08'}
+        coolant_on = true
+    endif
+endp
+
+@coolant_off
+    if coolant_on eq true
+        {nb, 'M09'}
+        coolant_on = false
+    endif
+endp
+
+; ===========================================
+; ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ G12.1/G13.1
+; ===========================================
+
+@check_z_move
+    cartesian_was_active = cartesian_active
+    if mill_tool eq true and cartesian_active eq true
+        if change(zpos) eq true
+            if abs(zpos - last_z_pos) > 0.001
+                need_cartesian_mode = true
+                in_cartesian_block = false
+                need_c_zero = true
+            else
+                need_cartesian_mode = false
+                in_cartesian_block = true
+                need_c_zero = false
+            endif
+        else
+            need_cartesian_mode = false
+            in_cartesian_block = true
+            need_c_zero = false
+        endif
+    else
+        need_cartesian_mode = false
+        in_cartesian_block = false
+        need_c_zero = false
+    endif
+endp
+
+@handle_cartesian
+    if need_cartesian_mode eq true
+        if cartesian_active eq true
+            {nb, 'G13.1'}
+            cartesian_active = false
+        endif
+    endif
+    if need_c_zero eq true
+        if abs(last_c_pos) > 0.001
+            {nb, 'G0 C0.'}
+            last_c_pos = 0
+        endif
+    endif
+endp
+
+@restore_cartesian
+    if mill_tool eq true and need_cartesian_mode eq true and cartesian_active eq false
+        if sv_operation eq false
+            if coolant_on eq false
+                {nb, 'M08'}
+                coolant_on = true
+            endif
+            {nb, 'G12.1'}
+            cartesian_active = true
+            in_cartesian_block = true
+            need_g_code = true
+        endif
+        need_cartesian_mode = false
+        need_c_zero = false
+    endif
+endp
+
+@ensure_cartesian
+    if mill_tool eq true and sv_operation eq false and cartesian_active eq false
+        if change(zpos) eq false or first_contour_move eq true
+            if coolant_on eq false
+                {nb, 'M08'}
+                coolant_on = true
+            endif
+            {nb, 'G12.1'}
+            cartesian_active = true
+            in_cartesian_block = true
+            need_g_code = true
+            first_contour_move = false
+        endif
+    endif
+endp
+
+; ===========================================
+; ПЕРЕМЕЩЕНИЯ
+; ===========================================
+
+@rapid_move
+    if job_machine_type eq milling
+        call @rapid_m
+    else
+        call @rapid_t
+    endif
+endp
+
+@rapid_t
+    if groove_active eq true
+        return
+    endif
+    xpos_f = '5.3(*2p)'
+    gcode = 0
+    {nb, ['G'gcode]}
+    {[' X'xpos], [' Z'zpos]}
+    last_z_pos = zpos
+    need_g_code = false
+endp
+
+@rapid_m
+    call @check_z_move
+    call @handle_cartesian
+    {nb}
+    gcode = 0
+    xpos_f = '5.3(p)'
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        {'  '}
+    endif
+    if mac_number eq 2 and rot_axis_type eq axis4_none
+        {[' X'xpos], [' Y'ypos:'5.3(*-1p)'], [' Z'zpos]}
+    else
+        {[' X'xpos], [' Y'ypos], [' Z'zpos]}
+    endif
+    last_z_pos = zpos
+endp
+
+; ===========================================
+; 4-ОСЕВЫЕ ПЕРЕМЕЩЕНИЯ (БАЗОВЫЕ)
+; ===========================================
+
+@move_4x
+    call @check_z_move
+    call @handle_cartesian
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+        in_cartesian_block = false
+        need_g_code = true
+    endif
+    if invert_x eq false
+        xpos_f = '5.3(*2)'
+    endif
+    gcode = 0
+    {nb}
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        {'  '}
+    endif
+    if cartesian_active eq true
+        {[' X'xpos], [' C'cpos]}
+    else
+        {[' X'xpos], [' Z'zpos], [' C'cpos]}
+    endif
+    cold = cpos
+    last_c_pos = cpos
+    first_feed = 0
+    if cartesian_active eq false
+        last_z_pos = zpos
+    endif
+endp
+
+@line_4x
+    call @check_z_move
+    call @handle_cartesian
+    call @ensure_cartesian
+    if invert_x eq false
+        xpos_f = '5.3(*2)'
+    endif
+    gcode = 1
+    {nb}
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    if cartesian_active eq true
+        {[' X'xpos], [' C'cpos]}
+    else
+        {[' X'xpos], [' Z'zpos], [' C'cpos]}
+    endif
+    if flag_feed eq true
+        {' F'feed}
+        flag_feed = false
+    else
+        if change(feed) eq true
+            {[' F'feed]}
+        endif
+    endif
+    cold = cpos
+    last_c_pos = cpos
+    if cartesian_active eq false
+        last_z_pos = zpos
+    endif
+    call @restore_cartesian
+endp
+
+@arc_4x
+    call @check_z_move
+    call @handle_cartesian
+    call @ensure_cartesian
+    if arc_direction eq CCW
+        gcode = 3
+    else
+        gcode = 2
+    endif
+    {nb}
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    if cartesian_active eq true
+        {[' X'xpos] [' C'cpos:ypos_f] [' R'radius:ypos_f]}
+    else
+        {[' X'xpos] [' Z'zpos] [' C'cpos:ypos_f] [' R'radius:ypos_f]}
+    endif
+    if flag_feed eq true
+        {' F'feed}
+        flag_feed = false
+    else
+        {[' F'feed]}
+    endif
+    last_z_pos = zpos
+    last_c_pos = cpos
+    call @restore_cartesian
+endp
+
+@move4x_dir
+    call @move_4x
+endp
+
+@line4x_dir
+    call @line_4x
+endp
+
+@arc4x_polar
+    call @arc_4x
+endp
+
+@move4x_polar
+    call @move_4x
+endp
+
+@line4x_polar
+    call @line_4x
+endp
+
+@arc4x_cartesian
+    call @arc_4x
+endp
+
+@move4x_cartesian
+    call @move_4x
+endp
+
+@line4x_cartesian
+    call @line_4x
+endp
+
+; ===========================================
+; ОСНОВНЫЕ ПРОЦЕДУРЫ (ТОКАРНЫЕ)
+; ===========================================
+
+@line
+    if job_machine_type eq milling
+        call @line_mill
+    else
+        call @line_turn
+    endif
+endp
+
+@line_turn
+    if groove_active eq true
+        return
+    endif
+    xpos_f = '5.3(*2p)'
+    gcode = 1
+    {nb, ['G'gcode]}
+    {[' X'xpos], [' Z'zpos]}
+    {[' F'feed]}
+    last_z_pos = zpos
+    need_g_code = false
+endp
+
+@line_mill
+    call @check_z_move
+    call @handle_cartesian
+    xpos_f = '5.3(p)'
+    gcode = 1
+    {nb}
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    if mac_number eq 2 and rot_axis_type eq axis4_none
+        {[' X'xpos], [' Y'ypos:'5.3(*-1p)'], [' Z'zpos]}
+    else
+        {[' X'xpos], [' Y'ypos], [' Z'zpos]}
+    endif
+    if m_feed_flag eq 1
+        {' F'feed}
+        m_feed_flag = 0
+    else
+        if change(feed) eq true
+            {[' F'feed]}
+        endif
+    endif
+    last_z_pos = zpos
+endp
+
+; ===========================================
+; ДУГИ
+; ===========================================
+
+@arc
+    if job_machine_type eq milling
+        call @arc_mill
+    else
+        call @arc_turn
+    endif
+endp
+
+@arc_turn
+    {nb}
+    if arc_direction eq CCW
+        gcode = 3
+    else
+        gcode = 2
+    endif
+    {['G'gcode] ' X'xend ' Z'zend}
+    if arc_size eq 360
+        ycenter = -ycenter
+        {' I'xcenter_rel, ' J'ycenter_rel}
+    else
+        if arc_size >= 180
+            radius = -radius
+        endif
+        {' R'radius}
+    endif
+    {[' F'feed]}
+    last_z_pos = zend
+    need_g_code = false
+endp
+
+@arc_mill
+    call @check_z_move
+    call @handle_cartesian
+    xpos_f = '5.3(p)'
+    if arc_direction eq CCW
+        gcode = 3
+    else
+        gcode = 2
+    endif
+    {nb}
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    {' X'xpos}
+    if change(ypos)
+        {' Y'(ypos * (-1))}
+    endif
+    {[' Z'zpos]}
+    if arc_plane eq XY
+        {[' I'xcenter_rel], [' J'ycenter_rel]}
+    endif
+    if arc_plane eq YZ
+        {[' J'xcenter_rel], [' K'ycenter_rel]}
+    endif
+    if arc_plane eq ZX
+        {[' K'xcenter_rel], [' I'ycenter_rel]}
+    endif
+    {[' F'feed]}
+    last_z_pos = zpos
+endp
+
+; ===========================================
+; КОМПЕНСАЦИЯ РАДИУСА ИНСТРУМЕНТА
+; ===========================================
+
+@compensation
+    if side eq COMP_LEFT
+        gcode = 41
+    endif
+    if side eq COMP_RIGHT
+        gcode = 42
+    endif
+    if side eq COMP_OFF
+        gcode = 40
+    endif
+    {nb, 'G'gcode, ' '}
+    if side <> COMP_OFF
+        skipline = false
+        need_g_code = false
+    endif
+endp
+
+; ===========================================
+; ЗАДЕРЖКА
+; ===========================================
+
+@delay
+    gcode = 4
+    {nb, 'G'gcode, ' P'delay_period:integer_def_f}
+    need_g_code = false
+endp
+
+; ===========================================
+; СМЕНА ИНСТРУМЕНТА (ТОКАРНАЯ ОБРАБОТКА)
+; ===========================================
+
+@turn_change_tool
+    call @stop_spindle
+    call @coolant_off
+    call @finish_drill4x
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    if !first_tool and tool_number <> prev_tool_number
+        {nb, 'G00 X[#500] Z[#501]'}
+        {nb, 'M01'}
+    endif
+    prev_tool_number = tool_number
+    {nb}
+    {nb, '(-------------------)'}
+    {nb, '('job_name' - 'msg')'}
+    {nb, '(-------------------)'}
+    {nb}
+    {nb, 'T'tool_number tool_number}
+    ; --- ВЫВОД СМЕЩЕНИЯ ЧЕРЕЗ ПЕРЕМЕННУЮ #502 ---
+    {nb, 'G[#502]'}
+    if spin_unit eq rpm
+        {nb, 'G97'}
+        save_g96 = 97
+        g96_used = false
+    else
+        {nb, 'G96'}
+        save_g96 = 96
+        g96_used = true
+        {nb, 'G92 S'max_spindle_speed:integer_def_f}
+    endif
+    {nb, 'G95'}
+    save_g99 = 95
+    {nb, 'G40'}
+    if tool_direction eq CW
+        mcode = 3
+    else
+        mcode = 4
+    endif
+    {nb, ' S'spin:integer_def_f, ' M'mcode}
+    {nb, 'M8'}
+    {nb, 'G0 X'xtool, ' Z'znext}
+    xpos = xnext
+    zpos = znext
+    last_z_pos = znext
+    spindle_on = true
+    coolant_on = true
+    mill_tool = false
+    ch_tool = 1
+    save_spin_unit = spin_unit
+    save_tool = tool_number
+    need_g_code = true
+endp
+
+; ===========================================
+; СМЕНА ИНСТРУМЕНТА (ФРЕЗЕРНАЯ/4-ОСЕВАЯ ОБРАБОТКА)
+; ===========================================
+
+@change_tool
+    call @stop_spindle
+    call @coolant_off
+    call @finish_drill4x
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    g96_used = false
+    first_contour_move = true
+    sv_operation = false
+    if tool_number eq 3 or tool_number eq 303
+        sv_operation = true
+    endif
+    if !first_tool
+        if mill_tool
+            {nb, 'M25'}
+        endif
+        {nb, 'G00 X[#500] Z[#501]'}
+        {nb, 'M01'}
+    endif
+    {nb}
+    {nb, '(-------------------)'}
+    {nb, '('job_name' - 'msg')'}
+    {nb, '(-------------------)'}
+    {nb}
+    {nb, 'T'tool_number tool_number}
+    ; --- ВЫВОД СМЕЩЕНИЯ ЧЕРЕЗ ПЕРЕМЕННУЮ #502 ---
+    {nb, 'G[#502]'}
+    {nb, 'G98 G40'}
+    {nb, 'G97 G98'}
+    save_g99 = 94
+    save_g96 = 97
+    if tool_direction eq CW
+        mcode = 3
+    else
+        mcode = 4
+    endif
+    {nb, 'M14'}
+    {nb, 'M64 S1500'}
+    {nb, ' S'spin:integer_def_f, ' M33'}
+    spindle_on = true
+    {nb, 'G0 X'xtool, ' Z'znext}
+    {nb, 'G0 C0.'}
+    xpos = xnext
+    zpos = znext
+    last_z_pos = znext
+    last_c_pos = 0.0
+    cpos = 0.0
+    mill_tool = true
+    ch_tool = 1
+    need_g_code = true
+    coolant_on = false
+endp
+
+; ===========================================
+; 4-ОСЕВОЕ СВЕРЛЕНИЕ
+; ===========================================
+
+@drill4x
+    local numeric drill_gcode
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    if drill_type eq peck
+        drill_gcode = 83
+    endif
+    if drill_type eq drilling
+        drill_gcode = 81
+    endif
+    if drill_type eq f_drill
+        drill_gcode = 82
+    endif
+    if drill_type eq tapping
+        drill_gcode = 84
+        {nb, 'M29 S'spin}
+    endif
+    if first_drill
+        drill4x_active = true
+        if coolant_on eq false
+            {nb, 'M08'}
+            coolant_on = true
+        endif
+        if plane eq 18
+            {nb, 'G0 X'xpos, [' Z'drill_upper_z], [' C'cpos]}
+        endif
+        if plane eq 19
+            {nb, 'G0 Z'zpos, [' X'drill_upper_z:xpos_f], [' C'cpos]}
+        endif
+        if rot_axis_type eq axis4_top or rot_axis_type eq axis4_radial
+            {nb, 'G'drill_gcode:gcode_f, ' X'drill_lower_z:xpos_f, ' R3.0'}
+        else
+            {nb, 'G'drill_gcode:gcode_f, ' Z'drill_lower_z, ' R3.0'}
+        endif
+        if drill_type eq peck
+            {' Q'down_step:numeric_def_f}
+        endif
+        if drill_type eq tapping
+            if down_step > 0
+                {' Q'down_step:numeric_def_f}
+            endif
+        endif
+        if drill_type eq f_drill
+            {' P'delay:integer_def_f}
+        endif
+        {' F'feed}
+        last_z_pos = drill_lower_z
+        need_g_code = false
+    else
+        {nb, 'C'cpos}
+    endif
+endp
+
+@finish_drill4x
+    if drill4x_active eq true
+        {nb, 'G80'}
+        drill4x_active = false
+        need_g_code = true
+    endif
+endp
+
+@drill4x_polar
+    call @drill4x
+endp
+
+@drill4x_cartesian
+    call @drill4x
+endp
+
+; ===========================================
+; СТАНДАРТНОЕ СВЕРЛЕНИЕ (ТОКАРНОЕ)
+; ===========================================
+
+@turn_drill
+    local numeric retract_dist, cut_depth
+    local numeric drill_gcode
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    if coolant_on eq false
+        {nb, 'M08'}
+        coolant_on = true
+    endif
+
+    if drill_type eq f_drill
+        retract_dist = 0.5
+        cut_depth = down_step
+        if cut_depth eq 0
+            cut_depth = 1.0
+        endif
+        {nb, 'G74 R'retract_dist:numeric_def_f}
+        {nb, 'G74 Z'drill_lower_z, ' Q'(cut_depth*1000):integer_def_f, ' R3.0', ' F'feed}
+        need_g_code = true
+        return
+    endif
+
+    if drill_type eq drilling
+        drill_gcode = 81
+    endif
+    if drill_type eq peck
+        drill_gcode = 83
+    endif
+    if drill_type eq tapping
+        drill_gcode = 84
+        {nb, 'M29 S'spin}
+    endif
+    if drill_type eq boring
+        drill_gcode = 85
+    endif
+    if drill_type eq r_boring
+        drill_gcode = 86
+    endif
+    if drill_type eq f_boring
+        drill_gcode = 89
+    endif
+
+    {nb, 'G'drill_gcode:gcode_f, ' Z'drill_lower_z, ' R3.0'}
+    if drill_type eq peck
+        {' Q'down_step:numeric_def_f}
+    endif
+    if drill_type eq tapping
+        if down_step > 0
+            {' Q'down_step:numeric_def_f}
+        endif
+    endif
+    if drill_type eq f_drill
+        {' P'delay:integer_def_f}
+    endif
+    {' F'feed}
+    {nb, 'G80'}
+    last_z_pos = drill_lower_z
+    need_g_code = true
+endp
+
+@end_drill
+    if rot_axis_type eq axis4_top or rot_axis_type eq axis4_radial or rot_axis_type eq axis4_face
+        call @finish_drill4x
+    endif
+    call @stop_spindle
+endp
+
+; ===========================================
+; ТОКАРНЫЕ ЦИКЛЫ
+; ===========================================
+
+@turning
+    local numeric ww uu rr aa bb
+    local logical ben1
+    local numeric tmp_rough_offset_x
+    if semi_finish
+        rough_offset_x = semi_offset_x
+        rough_offset_z = semi_offset_z
+        work_type = rough
+        if process_type eq long
+            if turning_mode <> internal
+                uu = save_x - first_pos_x
+            else
+                uu = first_pos_x - save_x
+            endif
+            down_step = (uu + 10)
+        else
+            ww = save_z - first_pos_z
+            down_step = (ww + 10)
+        endif
+        ben1 = true
+    endif
+    if work_type eq ROUGH
+        tmp_rough_offset_x = rough_offset_x
+        if last_pos_x < first_pos_x
+            if tmp_rough_offset_x > 0
+                tmp_rough_offset_x = -tmp_rough_offset_x
+            endif
+        else
+            if tmp_rough_offset_x < 0
+                tmp_rough_offset_x = -tmp_rough_offset_x
+            endif
+        endif
+        if process_type eq LONG
+            gcode = 71
+            {nb, 'G'gcode}
+            {' U'down_step, ' R'(down_step / 2)}
+            {nb, 'G'gcode, ' P'start_line, ' Q'end_line}
+            {' U'tmp_rough_offset_x, ' W'rough_offset_z}
+        else
+            gcode = 72
+            {nb, 'G'gcode}
+            {' W'down_step, ' R'(down_step / 2)}
+            {nb, 'G'gcode, ' P'start_line, ' Q'end_line}
+            {' U'tmp_rough_offset_x, ' W'rough_offset_z}
+        endif
+        {' F'feed}
+        ben2 = true
+        need_g_code = false
+    endif
+    if work_type eq COPY
+        ww = save_z - first_pos_z
+        uu = save_x - first_pos_x
+        aa = (uu - rough_offset_x)
+        bb = (ww - rough_offset_z)
+        rr = sqrt(aa * aa + bb * bb)
+        gcode = 73
+        if ben1 eq false
+            num_down_steps = rr / down_step + 1
+        else
+            num_down_steps = 1
+        endif
+        {nb, 'G'gcode, ' U'uu, ' W'ww, ' R'num_down_steps}
+        {nb, 'G'gcode, ' P'start_line, ' Q'end_line}
+        {' U'rough_offset_x, ' W'rough_offset_z}
+        {' F'feed}
+        need_g_code = false
+    endif
+endp
+
+@turn_proc
+endp
+
+@turn_endproc
+    call @stop_spindle
+endp
+
+; ===========================================
+; РЕЗЬБОНАРЕЗАНИЕ
+; ===========================================
+
+@thread
+    local string for for1 for2 for3
+    local numeric taper_angle
+    for = '3.3(n*1000)'
+    for1 = '2/2.0(P)'
+    for2 = '2/2.0(P*10)'
+    for3 = '5.0(P*1000)'
+    local numeric min_cut_depth_mm, finish_allowance_mm
+    local numeric thread_depth_mm, first_cut_mm
+    if min_down_step > 0
+        min_cut_depth_mm = min_down_step
+    else
+        min_cut_depth_mm = 0.05
+    endif
+    if last_cut > 0
+        finish_allowance_mm = last_cut
+    else
+        finish_allowance_mm = 0.05
+    endif
+    thread_depth_mm = depth
+    if down_step > 0 and down_step < thread_depth_mm
+        first_cut_mm = down_step
+    else
+        first_cut_mm = 0.2
+    endif
+    taper_angle = (first_pos_x - last_pos_x)
+    local logical is_tapered
+    if abs(taper_angle) > 0.01
+        is_tapered = true
+    else
+        is_tapered = false
+    endif
+    if lead_unit <> mm
+        lead = (25.4 / lead)
+    endif
+    if spin_dir1 eq 1
+        tool_direction = cw
+        if spin_dir_us eq false
+            call @stop_tool
+            call @start_tool
+        endif
+        spin_dir_us = true
+    else
+        tool_direction = ccw
+        if spin_dir_us1 eq false
+            call @stop_tool
+            call @start_tool
+            spin_dir_us = false
+        endif
+        spin_dir_us1 = true
+    endif
+    local numeric safe_x
+    safe_x = first_pos_x + 3.0
+    if coolant_on eq false
+        {nb, 'M08'}
+        coolant_on = true
+    endif
+    gcode = 0
+    {nb, 'G'gcode, ' X'safe_x:xpos_f, ' Z'first_pos_z}
+    {nb, 'G76 P020000 Q'min_cut_depth_mm:numeric_def_f, ' R'finish_allowance_mm:numeric_def_f}
+    if is_tapered eq true
+        {nb, 'G76 X'last_pos_x:xpos_f, ' Z'last_pos_z, ' R'(taper_angle/2):xpos_f}
+    else
+        {nb, 'G76 X'last_pos_x:xpos_f, ' Z'last_pos_z}
+    endif
+    {' P'thread_depth_mm:numeric_def_f, ' Q'first_cut_mm:numeric_def_f, ' F'lead}
+    need_g_code = true
+endp
+
+; ===========================================
+; КАНАВКИ И ОТРЕЗКА
+; ===========================================
+
+@groove
+    local string for1 for2 for3
+    local numeric step_x step_z
+    for1 = '2/2.0(P)'
+    for2 = '2/2.0(P*10)'
+    for3 = '5.0(P*1000)'
+
+    if msg <> ""
+        operation_name = msg
+    endif
+
+    if groove_active eq false
+        groove_active = true
+        groove_segments = 1
+        groove_first_x = first_pos_x
+        groove_first_z = first_pos_z
+        groove_min_x = last_pos_x
+        groove_max_z = last_pos_z
+        groove_min_z = last_pos_z
+        operation_type = "GROOVE"
+        return
+    endif
+
+    groove_segments = groove_segments + 1
+    if last_pos_x < groove_min_x
+        groove_min_x = last_pos_x
+    endif
+    if last_pos_z > groove_max_z
+        groove_max_z = last_pos_z
+    endif
+    if last_pos_z < groove_min_z
+        groove_min_z = last_pos_z
+    endif
+    return
+endp
+
+@finish_groove
+    local numeric step_x step_z final_z
+    local numeric start_x, start_z, end_x, end_z
+    local numeric safe_dia, cut_dia, intermediate_dia, approach_dia
+
+    if groove_min_x <= 1.0
+        {nb, '(CUTOFF WITH CHAMFER 45x0.5 AND SPEED CHANGE)'}
+        start_x = groove_first_x
+        start_z = groove_first_z
+        end_x = groove_min_x
+        end_z = groove_min_z
+        intermediate_dia = 1.5
+        approach_dia = start_x + 1.0
+        cut_dia = start_x - 0.5
+
+        if coolant_on eq false
+            {nb, 'M08'}
+            coolant_on = true
+        endif
+
+        {nb, 'G0 X'approach_dia:xpos_f}
+        {nb, 'G1 X'cut_dia:xpos_f, ' Z'(start_z - 0.5), ' F'feed}
+
+        step_x = down_step * 1000
+        if step_x eq 0
+            step_x = 1000
+        endif
+        {nb, 'G75 R0.1'}
+        {nb, 'G75 X'intermediate_dia:xpos_f, ' Z'start_z, ' P'step_x:integer_def_f, ' Q0 F'feed}
+
+        {nb, 'M60'}
+        {nb, 'G97 S600 M3'}
+        {nb, 'G95 F0.04'}
+        {nb, 'G1 X'intermediate_dia:xpos_f, ' F0.3'}
+        {nb, 'G1 X'end_x:xpos_f, ' F0.04'}
+        {nb, 'M61'}
+
+        {nb, 'G0 X'approach_dia:xpos_f}
+        groove_active = false
+        operation_type = ""
+        need_g_code = true
+        return
+    endif
+
+    if groove_active eq true and groove_segments > 0
+        if groove_min_z < 0
+            final_z = groove_min_z
+        else
+            final_z = groove_max_z
+        endif
+
+        gcode = 0
+        {nb, ['G'gcode]}
+        {[' X'groove_first_x:xpos_f], [' Z'groove_first_z]}
+
+        step_x = down_step * 1000
+        step_z = side_step * 1000
+        if step_z eq 0
+            step_z = abs(groove_first_z - final_z) * 1000
+        endif
+
+        {nb, 'G75 R0.1'}
+        {nb, 'G75 X'groove_min_x:xpos_f, ' Z'final_z}
+        {' P'step_x:integer_def_f, ' Q'step_z:integer_def_f}
+        {' F'feed}
+
+        {nb, ['G'gcode]}
+        {[' X'groove_first_x:xpos_f], [' Z'groove_first_z]}
+
+        call @stop_spindle
+        groove_active = false
+        groove_segments = 0
+        operation_type = ""
+        need_g_code = true
+    endif
+endp
+
+; ===========================================
+; УПРАВЛЕНИЕ ПОДАЧЕЙ И ШПИНДЕЛЕМ
+; ===========================================
+
+@m_feed_spin
+    first_line = 1
+    flag_feed = true
+endp
+
+@feed_spin
+    local logical print_nb
+    local logical skip_spin_output
+    skip_spin_output = false
+    if feed_unit eq 0
+        if save_g99 <> 94
+            feed_f = '5.0(p)'
+            {nb}
+            print_nb = true
+            {'G94'}
+        endif
+        save_g99 = 94
+    else
+        if save_g99 <> 95
+            if print_nb <> true
+                {nb}
+                print_nb = true
+            endif
+            {'G95'}
+            feed_f = '4.3(p)'
+        endif
+        save_g99 = 95
+    endif
+    if spin_unit eq rpm
+        if save_g96 <> 97
+            gcode = 97
+            if print_nb <> true
+                {nb}
+                print_nb = true
+            endif
+            {' G'gcode}
+            skip_spin_output = false
+        endif
+        save_g96 = 97
+    else
+        if save_g96 <> 96
+            gcode = 96
+            if print_nb <> true
+                {nb}
+                print_nb = true
+            endif
+            {' G'gcode}
+            if g96_used eq false
+                {nb, 'G92 S'max_spindle_speed:integer_def_f}
+                g96_used = true
+                skip_spin_output = true
+            endif
+        endif
+        save_g96 = 96
+    endif
+    if change(spin) and skip_spin_output eq false
+        if print_nb <> true
+            {nb}
+            print_nb = true
+        endif
+        {' S'spin}
+    endif
+    flag_feed = true
+    need_g_code = false
+endp
+
+; ===========================================
+; ЗАПУСК/ОСТАНОВКА ШПИНДЕЛЯ
+; ===========================================
+
+@start_tool
+endp
+
+@start_tool_mill
+    if tool_direction eq CW
+        mcode = 3
+    else
+        mcode = 4
+    endif
+    {nb, ' S'spin:integer_def_f, ' M33'}
+    spindle_on = true
+    need_g_code = false
+endp
+
+@stop_tool
+    {nb, ' G99 G40'}
+    need_g_code = true
+endp
+
+@stop_spindle
+    if spindle_on eq true
+        {nb, 'M5'}
+        spindle_on = false
+        need_g_code = true
+    endif
+endp
+
+; ===========================================
+; 4-ОСЕВАЯ ОБРАБОТКА (ИНФОРМАЦИЯ)
+; ===========================================
+
+@rotary_info
+    if rot_axis_type eq axis4_radial
+        plane = 19
+        flag_plane = true
+        G112 = 0
+        flag_g112 = FALSE
+        machine_plane = YZ
+    endif
+    if rot_axis_type eq axis4_top
+        plane = 19
+        flag_plane = true
+        G112 = 0
+        flag_g112 = FALSE
+        machine_plane = YZ
+    endif
+    if rot_axis_type eq axis4_face
+        plane = 18
+        flag_plane = true
+        G112 = 1
+        flag_g112 = true
+        machine_plane = XY
+    endif
+endp
+
+; ===========================================
+; ЗАГЛУШКИ
+; ===========================================
+
+@comment
+endp
+
+@text
+endp
+
+@parentheses
+endp
+
+@remark
+endp
+
+@blockcomment
+endp
+
+@linecomment
+endp
+
+@output
+endp
+
+@print
+endp
+
+@drill
+endp
+
+@my_drill
+endp
+
+@mirror
+endp
+
+@halt_program
+    {nb, 'M0'}
+    need_g_code = true
+endp
+
+@round_comp
+endp
+
+@start_of_job
+endp
+
+@end_of_job
+    if groove_active eq true
+        call @finish_groove
+    endif
+    call @finish_drill4x
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    if abs(last_c_pos) > 0.001
+        {nb, 'G0 C0.'}
+    endif
+    call @coolant_off
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    if mill_tool eq true
+        {nb, 'M65'}
+        {nb, 'M15'}
+    endif
+    sv_operation = false
+    first_contour_move = true
+    need_g_code = true
+endp
+
+@assign_axis
+endp
+
+@call_simple_proc
+    active(message) = FALSE
+    active(parm1) = FALSE
+    active(parm2) = FALSE
+    active(parm3) = FALSE
+    proc_count = 1
+    call @call_proc
+endp
+
+@turn_opt_parms
+endp
+
+@init_cpos
+endp
+
+@drill_point
+endp
+
+@chng_tool_cnext
+endp
+
+@call_prms
+endp
+
+@drill1
+endp
+
+@drill4x_pnt
+endp
