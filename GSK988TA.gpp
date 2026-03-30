@@ -14,41 +14,41 @@
     global numeric xold yold zold cold first_107
     global integer plane
     global integer save_g99 save_g96
-    global logical drill4x_active
-    global logical cartesian_active
-    global logical sv_operation
-    global logical need_cartesian_mode
-    global logical cartesian_was_active
-    global logical first_contour_move
-    global string current_operation_name
+    global logical drill4x_active  ; Флаг активного 4-осевого сверления
+    global logical cartesian_active ; Флаг активной цилиндрической интерполяции
+    global logical sv_operation     ; Флаг операции с SV в названии
+    global logical need_cartesian_mode ; Флаг что режим нужен
+    global logical cartesian_was_active ; Был ли активен режим до перемещения
+    global logical first_contour_move ; Флаг первого перемещения в контурной операции (не используется в логике G12.1, но может пригодиться)
+    global string current_operation_name ; Имя текущей операции из комментария
 
     ; === КРИТИЧЕСКИ ВАЖНО: ОБЪЯВЛЯЕМ ПРАВИЛЬНУЮ ПЕРЕМЕННУЮ ===
-    global numeric max_spindle_speed
-
+    global numeric max_spindle_speed  ; ← ЭТО ПЕРЕМЕННАЯ ИЗ НАСТРОЕК CAM!
+    
     ; Переменные для обработки канавки
     global logical groove_active
     global numeric groove_first_x, groove_first_z
     global numeric groove_min_x, groove_max_z, groove_min_z
     global integer groove_segments
-    global string operation_type
+    global string operation_type  ; Тип операции: "CUTOFF" или "GROOVE"
 
     ; Переменные для контроля шпинделя
     global logical spindle_on
     global logical g96_used
-    global logical coolant_on
+    global logical coolant_on  ; Флаг состояния СОЖ
 
     ; Отслеживание предыдущего инструмента
     global numeric prev_tool_number
-    global numeric last_z_pos
-    global numeric last_c_pos
-    global logical last_move_was_z
-    global logical in_cartesian_block
-    global logical need_c_zero
-    global logical need_g_code
-    global logical need_coolant
+    global numeric last_z_pos  ; Последняя позиция Z
+    global numeric last_c_pos  ; Последняя позиция C
+    global logical last_move_was_z ; Было ли последнее перемещение по Z
+    global logical in_cartesian_block ; Флаг что мы внутри блока G12.1
+    global logical need_c_zero ; Флаг что нужно вернуть C в 0
+    global logical need_g_code ; Флаг что нужно явно указать G-код
+    global logical need_coolant ; Флаг что нужно включить СОЖ
 
     ; === ПЕРЕМЕННАЯ ДЛЯ СМЕЩЕНИЯ СИСТЕМЫ КООРДИНАТ (ЧЕРЕЗ ПЕРЕМЕННУЮ) ===
-    global numeric g_offset_var   ; значение 54, 55 и т.д.
+    global numeric g_offset_var
 
     ; === ИНИЦИАЛИЗАЦИЯ ===
     groove_active = false
@@ -96,17 +96,17 @@
     xend_f = xpos_f
     ypos_f = '5.3'
     zpos_f = '5.3'
-    cpos_f = '5.3(*-1)'
+    cpos_f = '5.3'
     feed_f = '4.3(p)'
     tool_diameter_f = '5.3/1'
     blknum_f = '5.0(p)'
     tool_number_f = 'z2.0(n)'
     gcode_space = TRUE
     spin_f = '5.0(n)'
-
+    
     save_g99 = 94
     save_g96 = 97
-
+    
 endp
 
 ; ===========================================
@@ -206,6 +206,7 @@ endp
 
 @check_z_move
     cartesian_was_active = cartesian_active
+    
     if mill_tool eq true and cartesian_active eq true
         if change(zpos) eq true
             if abs(zpos - last_z_pos) > 0.001
@@ -236,6 +237,7 @@ endp
             cartesian_active = false
         endif
     endif
+    
     if need_c_zero eq true
         if abs(last_c_pos) > 0.001
             {nb, 'G0 C0.'}
@@ -251,6 +253,7 @@ endp
                 {nb, 'M08'}
                 coolant_on = true
             endif
+            
             {nb, 'G12.1'}
             cartesian_active = true
             in_cartesian_block = true
@@ -258,22 +261,6 @@ endp
         endif
         need_cartesian_mode = false
         need_c_zero = false
-    endif
-endp
-
-@ensure_cartesian
-    if mill_tool eq true and sv_operation eq false and cartesian_active eq false
-        if change(zpos) eq false or first_contour_move eq true
-            if coolant_on eq false
-                {nb, 'M08'}
-                coolant_on = true
-            endif
-            {nb, 'G12.1'}
-            cartesian_active = true
-            in_cartesian_block = true
-            need_g_code = true
-            first_contour_move = false
-        endif
     endif
 endp
 
@@ -293,10 +280,12 @@ endp
     if groove_active eq true
         return
     endif
+    
     xpos_f = '5.3(*2p)'
     gcode = 0
     {nb, ['G'gcode]}
     {[' X'xpos], [' Z'zpos]}
+    
     last_z_pos = zpos
     need_g_code = false
 endp
@@ -304,171 +293,67 @@ endp
 @rapid_m
     call @check_z_move
     call @handle_cartesian
+    
     {nb}
     gcode = 0
     xpos_f = '5.3(p)'
+    
     if need_g_code eq true
         {'G'gcode}
         need_g_code = false
     else
         {'  '}
     endif
+    
     if mac_number eq 2 and rot_axis_type eq axis4_none
         {[' X'xpos], [' Y'ypos:'5.3(*-1p)'], [' Z'zpos]}
     else
         {[' X'xpos], [' Y'ypos], [' Z'zpos]}
     endif
+    
     last_z_pos = zpos
+    call @restore_cartesian
 endp
-
-; ===========================================
-; 4-ОСЕВЫЕ ПЕРЕМЕЩЕНИЯ (БАЗОВЫЕ)
-; ===========================================
 
 @move_4x
     call @check_z_move
     call @handle_cartesian
-    if cartesian_active eq true
-        {nb, 'G13.1'}
-        cartesian_active = false
-        in_cartesian_block = false
-        need_g_code = true
-    endif
-    if invert_x eq false
+    
+    if invert_x eq true
+    else 
         xpos_f = '5.3(*2)'
     endif
+
     gcode = 0
     {nb}
+    
     if need_g_code eq true
         {'G'gcode}
         need_g_code = false
     else
         {'  '}
     endif
+    
     if cartesian_active eq true
         {[' X'xpos], [' C'cpos]}
     else
         {[' X'xpos], [' Z'zpos], [' C'cpos]}
     endif
+    
     cold = cpos
     last_c_pos = cpos
     first_feed = 0
+    
     if cartesian_active eq false
         last_z_pos = zpos
     endif
-endp
-
-@line_4x
-    call @check_z_move
-    call @handle_cartesian
-    call @ensure_cartesian
-    if invert_x eq false
-        xpos_f = '5.3(*2)'
-    endif
-    gcode = 1
-    {nb}
-    if need_g_code eq true
-        {'G'gcode}
-        need_g_code = false
-    else
-        if change(gcode) then
-            {'G'gcode}
-        else
-            {'  '}
-        endif
-    endif
-    if cartesian_active eq true
-        {[' X'xpos], [' C'cpos]}
-    else
-        {[' X'xpos], [' Z'zpos], [' C'cpos]}
-    endif
-    if flag_feed eq true
-        {' F'feed}
-        flag_feed = false
-    else
-        if change(feed) eq true
-            {[' F'feed]}
-        endif
-    endif
-    cold = cpos
-    last_c_pos = cpos
-    if cartesian_active eq false
-        last_z_pos = zpos
-    endif
+    
     call @restore_cartesian
 endp
 
-@arc_4x
-    call @check_z_move
-    call @handle_cartesian
-    call @ensure_cartesian
-    if arc_direction eq CCW
-        gcode = 3
-    else
-        gcode = 2
-    endif
-    {nb}
-    if need_g_code eq true
-        {'G'gcode}
-        need_g_code = false
-    else
-        if change(gcode) then
-            {'G'gcode}
-        else
-            {'  '}
-        endif
-    endif
-    if cartesian_active eq true
-        {[' X'xpos] [' C'cpos:ypos_f] [' R'radius:ypos_f]}
-    else
-        {[' X'xpos] [' Z'zpos] [' C'cpos:ypos_f] [' R'radius:ypos_f]}
-    endif
-    if flag_feed eq true
-        {' F'feed}
-        flag_feed = false
-    else
-        {[' F'feed]}
-    endif
-    last_z_pos = zpos
-    last_c_pos = cpos
-    call @restore_cartesian
-endp
-
-@move4x_dir
+@move4x
     call @move_4x
 endp
-
-@line4x_dir
-    call @line_4x
-endp
-
-@arc4x_polar
-    call @arc_4x
-endp
-
-@move4x_polar
-    call @move_4x
-endp
-
-@line4x_polar
-    call @line_4x
-endp
-
-@arc4x_cartesian
-    call @arc_4x
-endp
-
-@move4x_cartesian
-    call @move_4x
-endp
-
-@line4x_cartesian
-    call @line_4x
-endp
-
-; ===========================================
-; ОСНОВНЫЕ ПРОЦЕДУРЫ (ТОКАРНЫЕ)
-; ===========================================
 
 @line
     if job_machine_type eq milling
@@ -482,11 +367,13 @@ endp
     if groove_active eq true
         return
     endif
+    
     xpos_f = '5.3(*2p)'
     gcode = 1
     {nb, ['G'gcode]}
     {[' X'xpos], [' Z'zpos]}
     {[' F'feed]}
+    
     last_z_pos = zpos
     need_g_code = false
 endp
@@ -494,9 +381,11 @@ endp
 @line_mill
     call @check_z_move
     call @handle_cartesian
+    
     xpos_f = '5.3(p)'
     gcode = 1
     {nb}
+    
     if need_g_code eq true
         {'G'gcode}
         need_g_code = false
@@ -507,11 +396,13 @@ endp
             {'  '}
         endif
     endif
+    
     if mac_number eq 2 and rot_axis_type eq axis4_none
         {[' X'xpos], [' Y'ypos:'5.3(*-1p)'], [' Z'zpos]}
     else
         {[' X'xpos], [' Y'ypos], [' Z'zpos]}
     endif
+
     if m_feed_flag eq 1
         {' F'feed}
         m_feed_flag = 0
@@ -520,7 +411,57 @@ endp
             {[' F'feed]}
         endif
     endif
+    
     last_z_pos = zpos
+    call @restore_cartesian
+endp
+
+@line_4x
+    call @check_z_move
+    call @handle_cartesian
+    
+    if invert_x eq true
+    else 
+        xpos_f = '5.3(*2)'
+    endif
+    
+    gcode = 1
+    {nb}
+    
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    
+    if cartesian_active eq true
+        {[' X'xpos], [' C'cpos]}
+    else
+        {[' X'xpos], [' Z'zpos], [' C'cpos]}
+    endif
+    
+    if flag_feed eq true
+        {' F'feed}
+        flag_feed = false
+    else
+        if change(feed) eq true
+            {[' F'feed]}
+        endif
+    endif
+    
+    cold = cpos
+    last_c_pos = cpos
+    
+    if cartesian_active eq false
+        last_z_pos = zpos
+    endif
+    
+    call @restore_cartesian
 endp
 
 ; ===========================================
@@ -537,22 +478,25 @@ endp
 
 @arc_turn
     {nb}
-    if arc_direction eq CCW
+    if arc_direction eq CCW then
         gcode = 3
     else
         gcode = 2
     endif
     {['G'gcode] ' X'xend ' Z'zend}
-    if arc_size eq 360
+
+    if arc_size eq 360 then
         ycenter = -ycenter
         {' I'xcenter_rel, ' J'ycenter_rel}
     else
-        if arc_size >= 180
+        if arc_size >= 180 then
             radius = -radius
         endif
         {' R'radius}
     endif
+
     {[' F'feed]}
+    
     last_z_pos = zend
     need_g_code = false
 endp
@@ -560,13 +504,15 @@ endp
 @arc_mill
     call @check_z_move
     call @handle_cartesian
+    
     xpos_f = '5.3(p)'
-    if arc_direction eq CCW
+    if arc_direction eq CCW then
         gcode = 3
     else
         gcode = 2
     endif
     {nb}
+    
     if need_g_code eq true
         {'G'gcode}
         need_g_code = false
@@ -577,22 +523,27 @@ endp
             {'  '}
         endif
     endif
+    
     {' X'xpos}
     if change(ypos)
         {' Y'(ypos * (-1))}
     endif
     {[' Z'zpos]}
-    if arc_plane eq XY
+
+    if arc_plane eq XY then
         {[' I'xcenter_rel], [' J'ycenter_rel]}
     endif
-    if arc_plane eq YZ
+    if arc_plane eq YZ then
         {[' J'xcenter_rel], [' K'ycenter_rel]}
     endif
-    if arc_plane eq ZX
+    if arc_plane eq ZX then
         {[' K'xcenter_rel], [' I'ycenter_rel]}
     endif
+    
     {[' F'feed]}
+    
     last_z_pos = zpos
+    call @restore_cartesian
 endp
 
 ; ===========================================
@@ -600,17 +551,17 @@ endp
 ; ===========================================
 
 @compensation
-    if side eq COMP_LEFT
+    if side eq COMP_LEFT then
         gcode = 41
     endif
-    if side eq COMP_RIGHT
+    if side eq COMP_RIGHT then
         gcode = 42
     endif
-    if side eq COMP_OFF
+    if side eq COMP_OFF then
         gcode = 40
     endif
     {nb, 'G'gcode, ' '}
-    if side <> COMP_OFF
+    if side <> COMP_OFF then
         skipline = false
         need_g_code = false
     endif
@@ -634,6 +585,7 @@ endp
     call @stop_spindle
     call @coolant_off
     call @finish_drill4x
+    
     if cartesian_active eq true
         {nb, 'G13.1'}
         cartesian_active = false
@@ -641,19 +593,30 @@ endp
     need_cartesian_mode = false
     in_cartesian_block = false
     need_c_zero = false
+    
+    sv_operation = false
+    if msg <> ""
+        if instr(msg, "SV") > 0 or instr(msg, "Sv") > 0 or instr(msg, "sv") > 0
+            sv_operation = true
+        endif
+    endif
+    
     if !first_tool and tool_number <> prev_tool_number
         {nb, 'G00 X[#500] Z[#501]'}
         {nb, 'M01'}
     endif
+    
     prev_tool_number = tool_number
+    
     {nb}
     {nb, '(-------------------)'}
     {nb, '('job_name' - 'msg')'}
     {nb, '(-------------------)'}
     {nb}
+    
     {nb, 'T'tool_number tool_number}
-    ; --- ВЫВОД СМЕЩЕНИЯ ЧЕРЕЗ ПЕРЕМЕННУЮ #502 ---
     {nb, 'G[#502]'}
+    
     if spin_unit eq rpm
         {nb, 'G97'}
         save_g96 = 97
@@ -664,17 +627,26 @@ endp
         g96_used = true
         {nb, 'G92 S'max_spindle_speed:integer_def_f}
     endif
+    
     {nb, 'G95'}
     save_g99 = 95
     {nb, 'G40'}
-    if tool_direction eq CW
+    
+    if tool_direction eq CW then
         mcode = 3
     else
         mcode = 4
     endif
-    {nb, ' S'spin:integer_def_f, ' M'mcode}
+    
+    if spin > 0 then
+        {nb, ' S'spin:integer_def_f, ' M'mcode}
+    else
+        {nb, ' M'mcode}
+    endif
     {nb, 'M8'}
+    
     {nb, 'G0 X'xtool, ' Z'znext}
+    
     xpos = xnext
     zpos = znext
     last_z_pos = znext
@@ -695,6 +667,7 @@ endp
     call @stop_spindle
     call @coolant_off
     call @finish_drill4x
+    
     if cartesian_active eq true
         {nb, 'G13.1'}
         cartesian_active = false
@@ -702,12 +675,17 @@ endp
     need_cartesian_mode = false
     in_cartesian_block = false
     need_c_zero = false
+    
     g96_used = false
     first_contour_move = true
+    
     sv_operation = false
-    if tool_number eq 3 or tool_number eq 303
-        sv_operation = true
+    if msg <> ""
+        if instr(msg, "SV") > 0 or instr(msg, "Sv") > 0 or instr(msg, "sv") > 0
+            sv_operation = true
+        endif
     endif
+    
     if !first_tool
         if mill_tool
             {nb, 'M25'}
@@ -715,29 +693,39 @@ endp
         {nb, 'G00 X[#500] Z[#501]'}
         {nb, 'M01'}
     endif
+
     {nb}
     {nb, '(-------------------)'}
     {nb, '('job_name' - 'msg')'}
     {nb, '(-------------------)'}
     {nb}
+    
     {nb, 'T'tool_number tool_number}
-    ; --- ВЫВОД СМЕЩЕНИЯ ЧЕРЕЗ ПЕРЕМЕННУЮ #502 ---
     {nb, 'G[#502]'}
     {nb, 'G98 G40'}
     {nb, 'G97 G98'}
+    
     save_g99 = 94
     save_g96 = 97
-    if tool_direction eq CW
+    
+    if tool_direction eq CW then
         mcode = 3
     else
         mcode = 4
     endif
+    
     {nb, 'M14'}
     {nb, 'M64 S1500'}
-    {nb, ' S'spin:integer_def_f, ' M33'}
+    if spin > 0 then
+        {nb, ' S'spin:integer_def_f, ' M33'}
+    else
+        {nb, ' M33'}
+    endif
     spindle_on = true
+    
     {nb, 'G0 X'xtool, ' Z'znext}
     {nb, 'G0 C0.'}
+    
     xpos = xnext
     zpos = znext
     last_z_pos = znext
@@ -755,6 +743,7 @@ endp
 
 @drill4x
     local numeric drill_gcode
+    
     if cartesian_active eq true
         {nb, 'G13.1'}
         cartesian_active = false
@@ -762,51 +751,61 @@ endp
     need_cartesian_mode = false
     in_cartesian_block = false
     need_c_zero = false
-    if drill_type eq peck
+    
+    if drill_type eq peck then
         drill_gcode = 83
     endif
-    if drill_type eq drilling
+    if drill_type eq drilling then
         drill_gcode = 81
     endif
-    if drill_type eq f_drill
+    if drill_type eq f_drill then
         drill_gcode = 82
     endif
-    if drill_type eq tapping
+    if drill_type eq tapping then
         drill_gcode = 84
         {nb, 'M29 S'spin}
     endif
+
     if first_drill
         drill4x_active = true
+        
         if coolant_on eq false
             {nb, 'M08'}
             coolant_on = true
         endif
-        if plane eq 18
+        
+        if plane eq 18 
             {nb, 'G0 X'xpos, [' Z'drill_upper_z], [' C'cpos]}
         endif
-        if plane eq 19
+        if plane eq 19 
             {nb, 'G0 Z'zpos, [' X'drill_upper_z:xpos_f], [' C'cpos]}
         endif
+        
         if rot_axis_type eq axis4_top or rot_axis_type eq axis4_radial
-            {nb, 'G'drill_gcode:gcode_f, ' X'drill_lower_z:xpos_f, ' R3.0'}
+            {nb, 'G'drill_gcode, ' X'drill_lower_z:xpos_f, ' R3.0'}
         else
-            {nb, 'G'drill_gcode:gcode_f, ' Z'drill_lower_z, ' R3.0'}
+            {nb, 'G'drill_gcode, ' Z'drill_lower_z, ' R3.0'}
         endif
-        if drill_type eq peck
+        
+        if drill_type eq peck then
             {' Q'down_step:numeric_def_f}
         endif
-        if drill_type eq tapping
+        
+        if drill_type eq tapping then
             if down_step > 0
                 {' Q'down_step:numeric_def_f}
             endif
         endif
-        if drill_type eq f_drill
+        
+        if drill_type eq f_drill then
             {' P'delay:integer_def_f}
         endif
+        
         {' F'feed}
+        
         last_z_pos = drill_lower_z
         need_g_code = false
-    else
+    else 
         {nb, 'C'cpos}
     endif
 endp
@@ -832,8 +831,6 @@ endp
 ; ===========================================
 
 @turn_drill
-    local numeric retract_dist, cut_depth
-    local numeric drill_gcode
     if cartesian_active eq true
         {nb, 'G13.1'}
         cartesian_active = false
@@ -841,57 +838,55 @@ endp
     need_cartesian_mode = false
     in_cartesian_block = false
     need_c_zero = false
+    
     if coolant_on eq false
         {nb, 'M08'}
         coolant_on = true
     endif
-
-    if drill_type eq f_drill
-        retract_dist = 0.5
-        cut_depth = down_step
-        if cut_depth eq 0
-            cut_depth = 1.0
-        endif
-        {nb, 'G74 R'retract_dist:numeric_def_f}
-        {nb, 'G74 Z'drill_lower_z, ' Q'(cut_depth*1000):integer_def_f, ' R3.0', ' F'feed}
-        need_g_code = true
-        return
+    
+    if drill_type eq drilling then
+        gcode = 81
     endif
-
-    if drill_type eq drilling
-        drill_gcode = 81
+    if drill_type eq f_drill then
+        gcode = 82
     endif
-    if drill_type eq peck
-        drill_gcode = 83
+    if drill_type eq peck then
+        gcode = 83
     endif
-    if drill_type eq tapping
-        drill_gcode = 84
+    if drill_type eq tapping then
+        gcode = 84
         {nb, 'M29 S'spin}
     endif
-    if drill_type eq boring
-        drill_gcode = 85
+    if drill_type eq boring then
+        gcode = 85
     endif
-    if drill_type eq r_boring
-        drill_gcode = 86
+    if drill_type eq r_boring then
+        gcode = 86
     endif
-    if drill_type eq f_boring
-        drill_gcode = 89
+    if drill_type eq f_boring then
+        gcode = 89
     endif
-
-    {nb, 'G'drill_gcode:gcode_f, ' Z'drill_lower_z, ' R3.0'}
-    if drill_type eq peck
+    
+    {nb, 'G'gcode, ' Z'drill_lower_z, ' R3.0'}
+    
+    if drill_type eq peck then
         {' Q'down_step:numeric_def_f}
     endif
-    if drill_type eq tapping
+    
+    if drill_type eq tapping then
         if down_step > 0
             {' Q'down_step:numeric_def_f}
         endif
     endif
-    if drill_type eq f_drill
+    
+    if drill_type eq f_drill then
         {' P'delay:integer_def_f}
     endif
+    
     {' F'feed}
+    
     {nb, 'G80'}
+    
     last_z_pos = drill_lower_z
     need_g_code = true
 endp
@@ -911,7 +906,8 @@ endp
     local numeric ww uu rr aa bb
     local logical ben1
     local numeric tmp_rough_offset_x
-    if semi_finish
+
+    if semi_finish then
         rough_offset_x = semi_offset_x
         rough_offset_z = semi_offset_z
         work_type = rough
@@ -928,18 +924,21 @@ endp
         endif
         ben1 = true
     endif
-    if work_type eq ROUGH
+
+    if work_type eq ROUGH then
         tmp_rough_offset_x = rough_offset_x
-        if last_pos_x < first_pos_x
-            if tmp_rough_offset_x > 0
+
+        if last_pos_x < first_pos_x then
+            if tmp_rough_offset_x > 0 then
                 tmp_rough_offset_x = -tmp_rough_offset_x
             endif
         else
-            if tmp_rough_offset_x < 0
+            if tmp_rough_offset_x < 0 then
                 tmp_rough_offset_x = -tmp_rough_offset_x
             endif
         endif
-        if process_type eq LONG
+
+        if process_type eq LONG then
             gcode = 71
             {nb, 'G'gcode}
             {' U'down_step, ' R'(down_step / 2)}
@@ -952,22 +951,26 @@ endp
             {nb, 'G'gcode, ' P'start_line, ' Q'end_line}
             {' U'tmp_rough_offset_x, ' W'rough_offset_z}
         endif
+        
         {' F'feed}
         ben2 = true
         need_g_code = false
     endif
-    if work_type eq COPY
+
+    if work_type eq COPY then
         ww = save_z - first_pos_z
         uu = save_x - first_pos_x
         aa = (uu - rough_offset_x)
         bb = (ww - rough_offset_z)
         rr = sqrt(aa * aa + bb * bb)
         gcode = 73
+
         if ben1 eq false
             num_down_steps = rr / down_step + 1
         else
             num_down_steps = 1
         endif
+
         {nb, 'G'gcode, ' U'uu, ' W'ww, ' R'num_down_steps}
         {nb, 'G'gcode, ' P'start_line, ' Q'end_line}
         {' U'rough_offset_x, ' W'rough_offset_z}
@@ -994,24 +997,30 @@ endp
     for1 = '2/2.0(P)'
     for2 = '2/2.0(P*10)'
     for3 = '5.0(P*1000)'
+
     local numeric min_cut_depth_mm, finish_allowance_mm
     local numeric thread_depth_mm, first_cut_mm
+    
     if min_down_step > 0
         min_cut_depth_mm = min_down_step
     else
         min_cut_depth_mm = 0.05
     endif
+    
     if last_cut > 0
         finish_allowance_mm = last_cut
     else
         finish_allowance_mm = 0.05
     endif
+    
     thread_depth_mm = depth
+    
     if down_step > 0 and down_step < thread_depth_mm
         first_cut_mm = down_step
     else
         first_cut_mm = 0.2
     endif
+    
     taper_angle = (first_pos_x - last_pos_x)
     local logical is_tapered
     if abs(taper_angle) > 0.01
@@ -1019,9 +1028,11 @@ endp
     else
         is_tapered = false
     endif
+
     if lead_unit <> mm
         lead = (25.4 / lead)
     endif
+
     if spin_dir1 eq 1
         tool_direction = cw
         if spin_dir_us eq false
@@ -1038,26 +1049,32 @@ endp
         endif
         spin_dir_us1 = true
     endif
+
     local numeric safe_x
     safe_x = first_pos_x + 3.0
+    
     if coolant_on eq false
         {nb, 'M08'}
         coolant_on = true
     endif
+    
     gcode = 0
     {nb, 'G'gcode, ' X'safe_x:xpos_f, ' Z'first_pos_z}
+    
     {nb, 'G76 P020000 Q'min_cut_depth_mm:numeric_def_f, ' R'finish_allowance_mm:numeric_def_f}
+    
     if is_tapered eq true
         {nb, 'G76 X'last_pos_x:xpos_f, ' Z'last_pos_z, ' R'(taper_angle/2):xpos_f}
     else
         {nb, 'G76 X'last_pos_x:xpos_f, ' Z'last_pos_z}
     endif
+    
     {' P'thread_depth_mm:numeric_def_f, ' Q'first_cut_mm:numeric_def_f, ' F'lead}
     need_g_code = true
 endp
 
 ; ===========================================
-; КАНАВКИ И ОТРЕЗКА
+; КАНАВКИ И ОТРЕЗКА (УЛУЧШЕННЫЕ)
 ; ===========================================
 
 @groove
@@ -1185,60 +1202,68 @@ endp
 @feed_spin
     local logical print_nb
     local logical skip_spin_output
+
     skip_spin_output = false
+
     if feed_unit eq 0
-        if save_g99 <> 94
+        if save_g99 <> 94 
             feed_f = '5.0(p)'
             {nb}
             print_nb = true
             {'G94'}
-        endif
+        endif 
         save_g99 = 94
     else
         if save_g99 <> 95
             if print_nb <> true
                 {nb}
                 print_nb = true
-            endif
+            endif 
             {'G95'}
             feed_f = '4.3(p)'
         endif
         save_g99 = 95
     endif
+    
     if spin_unit eq rpm
-        if save_g96 <> 97
+        if save_g96 <> 97  
             gcode = 97
             if print_nb <> true
                 {nb}
                 print_nb = true
-            endif
+            endif 
             {' G'gcode}
             skip_spin_output = false
         endif
         save_g96 = 97
     else
-        if save_g96 <> 96
+        if save_g96 <> 96 
             gcode = 96
             if print_nb <> true
                 {nb}
                 print_nb = true
-            endif
+            endif 
             {' G'gcode}
+            
             if g96_used eq false
                 {nb, 'G92 S'max_spindle_speed:integer_def_f}
                 g96_used = true
                 skip_spin_output = true
             endif
-        endif
+        endif 
         save_g96 = 96
     endif
-    if change(spin) and skip_spin_output eq false
+
+    if change(spin) and skip_spin_output eq false then
         if print_nb <> true
             {nb}
             print_nb = true
+        endif 
+        if spin > 0 then
+            {' S'spin}
         endif
-        {' S'spin}
     endif
+    
     flag_feed = true
     need_g_code = false
 endp
@@ -1251,11 +1276,12 @@ endp
 endp
 
 @start_tool_mill
-    if tool_direction eq CW
+    if tool_direction eq CW then
         mcode = 3
     else
         mcode = 4
     endif
+    
     {nb, ' S'spin:integer_def_f, ' M33'}
     spindle_on = true
     need_g_code = false
@@ -1275,7 +1301,7 @@ endp
 endp
 
 ; ===========================================
-; 4-ОСЕВАЯ ОБРАБОТКА (ИНФОРМАЦИЯ)
+; 4-ОСЕВАЯ ОБРАБОТКА
 ; ===========================================
 
 @rotary_info
@@ -1300,6 +1326,141 @@ endp
         flag_g112 = true
         machine_plane = XY
     endif
+endp
+
+@move4x_dir
+    call @move_4x
+endp
+
+@line4x_dir
+    call @line_4x
+endp
+
+@move4x_polar
+    call @move_4x
+endp
+
+@line4x_polar
+    call @line_4x
+endp
+
+@arc4x_polar
+    call @arc
+endp
+
+@move4x_cartesian
+    call @move_4x
+endp
+
+@line4x_cartesian
+    local numeric xx cc yy
+    if first_line eq 1
+        yy = sin(cold) * xold
+        xx = cos(cold) * xold
+        first_line = 0
+    endif
+
+    call @check_z_move
+    call @handle_cartesian
+
+    gcode = 1
+    {nb}
+    
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    
+    {[' X'xpos], [' C'cpos], [' Z', zpos]}
+
+    if flag_feed eq true
+        {' F'feed}
+        flag_feed = false
+    else
+        {[' F'feed]}
+    endif
+    
+    last_z_pos = zpos
+    last_c_pos = cpos
+    call @restore_cartesian
+endp
+
+@arc4x_cartesian
+    call @check_z_move
+    call @handle_cartesian
+
+    if arc_direction eq CCW then
+        gcode = 3
+    else
+        gcode = 2
+    endif
+
+    {nb}
+    
+    if need_g_code eq true
+        {'G'gcode}
+        need_g_code = false
+    else
+        if change(gcode) then
+            {'G'gcode}
+        else
+            {'  '}
+        endif
+    endif
+    
+    {[' X'xpos] [' C'cpos] [' R'radius:ypos_f]}
+
+    if flag_feed eq true
+        {' F'feed}
+        flag_feed = false
+    else
+        {[' F'feed]}
+    endif
+    
+    last_z_pos = zpos
+    last_c_pos = cpos
+    call @restore_cartesian
+endp
+
+@start_cartesian
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    
+    {nb, 'G0 C', cpos, [' X'xpos]}
+    
+    if drill4x_active eq false and sv_operation eq false
+        if coolant_on eq false
+            {nb, 'M08'}
+            coolant_on = true
+        endif
+        
+        {nb, 'G12.1'}
+        cartesian_active = true
+        in_cartesian_block = true
+        need_g_code = true
+    endif
+endp
+
+@end_cartesian
+    if cartesian_active eq true
+        {nb, 'G13.1'}
+        cartesian_active = false
+    endif
+    need_cartesian_mode = false
+    in_cartesian_block = false
+    need_c_zero = false
+    need_g_code = true
 endp
 
 ; ===========================================
@@ -1354,22 +1515,29 @@ endp
     if groove_active eq true
         call @finish_groove
     endif
+    
     call @finish_drill4x
+    
     if cartesian_active eq true
         {nb, 'G13.1'}
         cartesian_active = false
     endif
+    
     if abs(last_c_pos) > 0.001
         {nb, 'G0 C0.'}
     endif
+    
     call @coolant_off
+    
     need_cartesian_mode = false
     in_cartesian_block = false
     need_c_zero = false
+    
     if mill_tool eq true
         {nb, 'M65'}
         {nb, 'M15'}
     endif
+    
     sv_operation = false
     first_contour_move = true
     need_g_code = true
