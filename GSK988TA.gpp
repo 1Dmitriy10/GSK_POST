@@ -124,13 +124,13 @@ endp
     {nl, '#501 = 150.0   (Z)'}
     {nl, 'M51'}
     {nb, 'G[#502]'}
-    {nb, 'G00 X[#500] Z[#501]'}
+    {nb, 'G53 X[#500] Z[#501]'}
 endp
 
 @end_program
     call @stop_spindle
     call @coolant_off
-    {nb, 'G00 X[#500] Z[#501]'}
+    {nb, 'G53 X[#500] Z[#501]'}
     {nb, 'M30'}
 endp
 
@@ -602,7 +602,7 @@ endp
     endif
     
     if !first_tool and tool_number <> prev_tool_number
-        {nb, 'G00 X[#500] Z[#501]'}
+        {nb, 'G53 X[#500] Z[#501]'}
         {nb, 'M01'}
     endif
     
@@ -690,7 +690,7 @@ endp
         if mill_tool
             {nb, 'M25'}
         endif
-        {nb, 'G00 X[#500] Z[#501]'}
+        {nb, 'G53 X[#500] Z[#501]'}
         {nb, 'M01'}
     endif
 
